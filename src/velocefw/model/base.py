@@ -1,326 +1,278 @@
 """Base classes and utilities for model definition and composition.
 
-BaseModel is the core class that all models inherit from. It defines the basic
-interface for models, including parameter handling, evaluation, and algebraic
-composition.
-
-The ParamMeta class stores metadata for each parameter, including its index in
-the full global theta vector, its local index within the node's parameter block,
-and optional human-readable names.
-
-The Layout class defines the structure of the global parameter vector for a
-model, including metadata for each parameter.
-
-The _LayoutBuilder class is a helper for constructing the Layout from a model
-expression tree.
-
-The FixedConstant class is a simple model that represents a constant value,
-which can be used in model expressions to allow for seamless integration of
-scalar constants.
-
-The UnaryOp and BinaryOp classes represent unary and binary operations on
-models, allowing for algebraic composition of models using standard operators
-like +, -, *, /, and **.
-
+BaseModel defines the model interface (n_params, param_names, evaluate) and
+the algebraic operators. Leaf models implement evaluate; composite models are
+CompoundModel instances that combine the outputs of their children with a function
+(np.add, np.exp, …). Scalars in expressions become FixedConstant. The parameter
+layout of a model is built by velocefw.model.layout.TreeLayout.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
-from collections import defaultdict
-from dataclasses import dataclass
+import numbers
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .layout import TreeLayout
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
+_POSITIONAL_KINDS = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
 
-@dataclass(frozen=False)
-class ParamMeta:
-    """Metadata for a parameter.
+_RESERVED_MODEL_CHARS = frozenset(".[]")
 
-    Parameter in the full global theta vector, which is the concatenation of all
-    node parameters.
+
+# Utility functions for BaseModel -----------------------------------------------------
+def _defining_class(cls: type, attr: str) -> type:
+    """Return the class in ``cls.__mro__`` whose body defines ``attr``."""
+    for klass in cls.__mro__:
+        if attr in klass.__dict__:
+            return klass
+    msg = f"{cls.__name__} has no attribute {attr!r}."
+    logger.error(msg)
+    raise AttributeError(msg)
+
+
+def _is_abstract(cls: type, attr: str) -> bool:
+    """Whether ``attr`` resolves to an abstract method or property on ``cls``.
+
+    Reads ``__isabstractmethod__`` directly (not ``__abstractmethods__``)
+    """
+    return bool(getattr(getattr(cls, attr, None), "__isabstractmethod__", False))
+
+
+def _is_concrete(cls: type) -> bool:
+    """Whether ``cls`` implements both ``evaluate`` and ``n_params``."""
+    return not (_is_abstract(cls, "evaluate") or _is_abstract(cls, "n_params"))
+
+
+def _check_evaluate_signature(cls: type) -> None:
+    """Check that ``cls.evaluate`` accepts ``(self, theta, x, **kwargs)``.
+
+    Raises
+    ------
+    TypeError
+        When ``evaluate`` cannot be called positionally with ``theta`` and
+        ``x``, or does not accept ``**kwargs``.
+
+    """
+    sig = inspect.signature(cls.evaluate)
+    params = list(sig.parameters.values())
+    # Boolean if *args is used
+    has_var_positional = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    n_positional = sum(p.kind in _POSITIONAL_KINDS for p in params)
+    if n_positional < 3 and not has_var_positional:  # noqa: PLR2004 (self, theta, x)
+        # Not enough arguments and no *args to absorb them
+        msg = f"{cls.__name__}.evaluate must accept (self, theta, x, **kwargs);"
+        msg += f" got {sig}."
+        logger.error(msg)
+        raise TypeError(msg)
+
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        # No **kwargs (kwargs needs to be accepted and in case ignored if not used)
+        msg = f"{cls.__name__}.evaluate must accept **kwargs; got {sig}."
+        logger.error(msg)
+        raise TypeError(msg)
+
+
+def _check_override_pair(cls: type, attr: str, companion: str) -> None:
+    """Forbid overriding ``attr`` below a concrete class that owns ``companion``.
+
+    Example: a subclass of ``PolynomialBasis`` that redefines ``evaluate`` but
+    inherits ``n_params`` would silently keep the parent's parameter count.
+    This is done to avoid forgetting to update both ``attr`` and incurring in
+    issues later when applying the model.
+    Inheriting ``companion`` from an *abstract* base is allowed, since there is
+    no concrete pairing to break.
+
+    Raises
+    ------
+    TypeError
+        When ``attr`` is defined in a strict subclass of the concrete class
+        that defines ``companion``.
+
+    """
+    owner = _defining_class(cls, attr)
+    companion_owner = _defining_class(cls, companion)
+    if (
+        owner is not companion_owner
+        and issubclass(owner, companion_owner)
+        and _is_concrete(companion_owner)
+    ):
+        msg = f"{cls.__name__} overrides {attr!r} (in {owner.__name__}) but"
+        msg += f" inherits {companion!r} from {companion_owner.__name__}."
+        msg += f" Define {companion!r} as well (delegate to super() if it is"
+        msg += " unchanged)."
+        logger.error(msg)
+        raise TypeError(msg)
+
+
+def _wrap_scalar(obj: float | np.number | BaseModel) -> BaseModel:
+    """Return a ``BaseModel`` instance representing the input object.
+
+    Create a ``BaseModel`` model from a scalar value, or return the input
+    if it's already a `BaseModel`.
+
+    Parameters
+    ----------
+    obj : float | np.number | BaseModel
+        The object to convert into a ``BaseModel``. If it's a scalar (float or
+        numpy.number), it will be wrapped in a ``FixedConstant`` model. If it's
+        already a `BaseModel`, it will be returned as is.
+
+    Returns
+    -------
+    BaseModel
+        The wrapped ``BaseModel`` instance.
+
+    Raises
+    ------
+    TypeError
+        When the input object is not a scalar value or a ``BaseModel``.
+
+    """
+    if isinstance(obj, BaseModel):
+        return obj
+    if isinstance(obj, (int, float, np.number)):
+        return FixedConstant(value=float(obj))
+    msg = f"Cannot convert object of type {type(obj)} into a BaseModel"
+    logger.error(msg)
+    raise TypeError(msg)
+
+
+# BaseModel ---------------------------------------------------------------------------
+class BaseModel(ABC):
+    """Abstract base class for all models.
+
+    A model is stateless: it never stores parameter values. It only knows how
+    many parameters it has, what they are called, and how to evaluate itself
+    for a given parameter vector ``theta`` and input ``x``. This keeps the
+    model separate from any particular fit, so the same instance can be reused
+    across fits, samplers and worker processes.
+
+    Models are either *leaves* (e.g. ``Constant``, ``PolynomialBasis``,
+    ``FourierSeries`` or a user-defined model), which own a contiguous block of
+    parameters, or *composites* (``CompoundModel``), which own no parameters and
+    combine the outputs of their ``children``. Composites are created with the
+    operators ``+ - * / **`` (and their reflected forms) and unary ``-``, or
+    explicitly, e.g. ``CompoundModel(np.exp, model)``. Scalars in expressions are
+    wrapped in ``FixedConstant``.
+
+    The global parameter vector of a composite is the concatenation of its
+    leaves' blocks, depth-first and left to right. Its names, indices and
+    masks are given by ``model.layout`` (see ``TreeLayout``).
+
+    Parameters
+    ----------
+    name : str | None, optional
+        Label of the model. It is used as the key in the layout (``"poly"``,
+        or ``"poly[k]"`` when the name is repeated) and as the prefix of
+        parameter names when they are ambiguous. Defaults to the lower-cased
+        class name. For leaf models it must not be empty and must not contain
+        ``"."``, ``"["`` or ``"]"``.
+    formula : str | None, optional
+        Readable expression of the model, e.g. ``"(vgamma + FS)"``. Set by
+        ``CompoundModel``; defaults to ``name``.
+
+    Attributes
+    ----------
+    name : str
+        Model label (see ``name`` above).
+    formula : str
+        Readable expression of the model.
+    children : tuple[BaseModel, ...]
+        Sub-models. Empty for leaf models.
+    layout : TreeLayout
+        Parameter layout of the model tree: names, ``name_to_index``,
+        ``mask(key)``, ``get_index(name)`` and ``n_params``. It is rebuilt on
+        each access, so it always reflects the current model.
+
+    Notes
+    -----
+    Subclassing rules:
+
+    - Leaf models must implement the ``n_params`` property and
+      ``evaluate(self, theta, x, **kwargs)``, and should override
+      ``param_names`` (defaults to ``p0, p1, ...``). ``evaluate`` must accept
+      ``**kwargs``, even if it ignores them.
+    - A subclass missing ``n_params`` or ``evaluate`` is abstract and cannot
+      be instantiated, which allows intermediate base classes.
+    - When subclassing a concrete model, ``evaluate`` and ``n_params`` must be
+      overridden together, and overriding ``n_params`` also requires
+      ``param_names``. Otherwise a ``TypeError`` is raised when the class is
+      defined.
+    - When the layout is built (and therefore by ``compile_model``),
+      ``validate_interface`` checks every leaf: ``n_params`` must be an
+      integer ``>= 0``, and ``param_names`` must hold exactly ``n_params``
+      unique, non-empty names without ``"."``.
+    - A model with ``children`` owns no parameters itself: its ``n_params``
+      is the sum of its children's. It must implement
+      ``combine(*outputs)``. Subclass ``CompoundModel`` to write a custom composite.
+    - Subclasses must call ``super().__init__(name=...)``. If they don't,
+      ``name`` and ``formula`` fall back to the class defaults.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from velocefw.model import BaseModel, Constant, FourierSeries
+    >>> class Line(BaseModel):
+    ...     @property
+    ...     def n_params(self):
+    ...         return 2
+    ...
+    ...     @property
+    ...     def param_names(self):
+    ...         return ["slope", "intercept"]
+    ...
+    ...     def evaluate(self, theta, x, **kwargs):
+    ...         return theta[0] * np.asarray(x, float) + theta[1]
+    >>> model = Constant(name="vgamma") + Line(name="trend") + FourierSeries(nharm=1)
+    >>> model.layout.names
+    ['c', 'slope', 'intercept', 'a1', 'b1']
+    >>> model.layout.mask("trend")
+    array([False,  True,  True, False, False])
+
     """
 
-    node: int  # counter for the node to ensure
-    model_name: str  # name of the model node this parameter belongs to
-    model_counter: int  # counter for the model node to ensure unique global names
-    local_name: str  # optional human-readable name within the node
-    local_index: int  # index within the node's local theta block
-    index: int  # global index in theta_full
-    global_name: str | None = None  # optional human-readable global name
+    _name: str | None = None
+    _formula: str | None = None
 
+    def __init__(self, name: str | None = None, formula: str | None = None) -> None:
+        """Set name and formula of the model."""
+        self._name = name  # instance attribute, overrides the class default
+        self._formula = formula
 
-@dataclass
-class Layout:
-    """Layout of the global parameter vector."""
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Check the subclass interface at class-definition time."""
+        super().__init_subclass__(**kwargs)
 
-    ndim: int
-    params_meta: list[ParamMeta]
-    name_to_index: Mapping[str, int] | None = None
+        if not _is_abstract(cls, "evaluate"):
+            _check_evaluate_signature(cls)
 
-    def __post_init__(self) -> None:
-        """Complete global names for parameters."""
-        _ = self.names
+        if not _is_concrete(cls):
+            return
 
+        # Check if both evaluate, n_params and param_names have been changed
+        # together and one was not forgot.
+        _check_override_pair(cls, "evaluate", "n_params")
+        _check_override_pair(cls, "n_params", "evaluate")
+        _check_override_pair(cls, "n_params", "param_names")
+
+    # To be implemented by subclasses.
     @property
-    def names(self) -> list[str]:
-        """List of parameter names in the global theta vector."""
-        out: list[str] = []
-        self.name_to_index = {}  # build name_to_index mapping while generating names
-        repeated_local_names = defaultdict(int)
-        for param in self.params_meta:
-            repeated_local_names[param.local_name] += 1
-
-        repeated_models = {
-            param.model_name for param in self.params_meta if param.model_counter > 0
-        }
-
-        for param in self.params_meta:
-            local_name = param.local_name
-            model_name = param.model_name
-            if model_name in repeated_models:
-                out.append(f"{model_name}{param.model_counter}.{local_name}")
-            elif repeated_local_names[local_name] > 1:
-                out.append(f"{model_name}.{local_name}")
-            else:
-                out.append(f"{local_name}")
-            param.global_name = out[-1]
-            self.name_to_index[param.global_name] = param.index
-        return out
-
-    def _available_names_mapped(self) -> tuple[set[str], dict[str, list[int]]]:
-        """Set of model names in the layout and how they map to parameter indices.
-
-        Returns
-        -------
-        set[str]
-            A set of unique model names present in the layout, with counters
-            appended to ensure uniqueness when the same model appears multiple
-            times in the expression tree.
-        dict[str, list[int]]
-            A mapping from each unique model name to a list of global parameter
-            indices corresponding to that model. This allows for easy retrieval
-            of the parameters associated with each model in the layout.
-            unique model name -> list of indices in theta_full of that model
-
-        """
-        counts = {}
-        for param in self.params_meta:
-            # Add 1 to the model_counter to get the total count of that model in
-            # the layout
-            counts[param.model_name] = max(
-                param.model_counter + 1,
-                counts.get(param.model_name, 0),
-            )
-        available_names = set()
-        map_model_to_index = defaultdict(list)
-
-        for param in self.params_meta:
-            effective_name = (
-                f"{param.model_name}{param.model_counter}"
-                if counts[param.model_name] > 1
-                else param.model_name
-            )
-            available_names.add(effective_name)
-            map_model_to_index[effective_name].append(param.index)
-        return available_names, map_model_to_index
-
-    def model_names(self) -> set[str]:
-        """Set of unique model names in the layout, with counters for duplicates.
-
-        Returns
-        -------
-        set[str]
-            A set of unique model names present in the layout, with counters
-            appended to ensure uniqueness when the same model appears multiple
-            times in the expression tree. This allows for easy identification of
-            the different models that are part of the overall model expression.
-
-        """
-        available_names, _ = self._available_names_mapped()
-        return available_names
-
-    def mask(self, model_name: str) -> np.ndarray:
-        """Boolean mask for the parameters of a given model name.
-
-        Parameters
-        ----------
-        model_name : str
-            The name of the model for which to create the mask. This should be
-            one of the unique model names returned by the `model_names` method,
-            which may include counters if the same model appears multiple times
-            in the expression tree.
-
-        Returns
-        -------
-        np.ndarray
-            A boolean array of length `ndim` where True indicates that the
-            parameter at that index belongs to the specified model, and False
-            otherwise. This allows for easy selection of the parameters
-            associated with a particular model when working with the full
-            parameter vector.
-
-        """
-        mask = np.zeros(self.ndim, dtype=bool)
-        available_names, map_model_to_index = self._available_names_mapped()
-
-        if model_name not in available_names:
-            msg = f"Model name '{model_name}' not found in layout."
-            msg += f" Available model names: {available_names}."
-            logger.error(msg)
-            raise ValueError(msg)
-
-        for index in map_model_to_index[model_name]:
-            mask[index] = True
-
-        return mask
-
-    def get_index(self, name: str) -> int:
-        """Global index of a parameter by full name.
-
-        Parameters
-        ----------
-        name : str
-            The full name of the parameter to find.
-
-        Returns
-        -------
-        int
-            The global index of the parameter in the full theta vector.
-
-        Raises
-        ------
-        KeyError
-            If the parameter name is not found in the layout.
-
-        """
-        if self.name_to_index is not None:
-            try:
-                return self.name_to_index[name]
-            except KeyError:
-                logger.debug(
-                    "Parameter name '%s' not found in layout name_to_index mapping."
-                    " Falling back to linear search in names list.",
-                    name,
-                )
-        names = self.names
-        try:
-            return names.index(name)
-        except ValueError:
-            msg = f"Parameter name '{name}' not found in layout."
-            logger.exception(msg)
-            raise
-
-
-class _LayoutBuilder:
-    """Helper class to build a Layout from an expression tree."""
-
-    def __init__(self) -> None:
-        """Initialize an empty _LayoutBuilder."""
-        self.params_meta: list[ParamMeta] = []
-        self.current_index = 0
-
-    def add_node_params(self, node: BaseModel) -> None:
-        """Add the parameters of the input node to the layout.
-
-        The local name of the parameters are maintained if possible, but the
-        global name is made unique by prefixing with the node name and adding a
-        suffix if needed to avoid conflicts with existing global names. This
-        allows for better interpretability of the parameters in the context of
-        the model expression tree, while ensuring that each parameter has a
-        unique global name in the layout. The global name is used for the final
-        parameter vector, while the local name is used for the parameters within
-        the context of the node.
-
-        Parameters
-        ----------
-        node : BaseModel
-            The model node whose parameters are being added to the layout.
-
-        """
-        node_counter = 0
-        model_counter = 0
-        for param in self.params_meta:
-            node_counter = max(node_counter, param.node + 1)
-            if param.model_name == node.name:
-                model_counter = max(model_counter, param.model_counter + 1)
-
-        for local_index, local_name in enumerate(node.param_names):
-            self.params_meta.append(
-                ParamMeta(
-                    node=node_counter,
-                    model_name=node.name,
-                    model_counter=model_counter,
-                    local_name=local_name,
-                    local_index=local_index,
-                    index=self.current_index + local_index,
-                ),
-            )
-
-        self.current_index += len(node.param_names)
-
-    def build(self) -> Layout:
-        return Layout(ndim=self.current_index, params_meta=self.params_meta)
-
-
-class BaseModel:
-    """Base class for all models."""
-
-    def __init__(self, name: str | None = None) -> None:
-        """Initialize the BaseModel by assigning a name.
-
-        Parameters
-        ----------
-        name : str | None, optional
-            The name of the model, by default None
-
-        """
-        self._name = name
-
-    def __init_subclass__(cls) -> None:
-        """Check that subclasses implement the required interface."""
-        super().__init_subclass__()
-
-        # Only check if subclass overrides evaluate
-        if "evaluate" in cls.__dict__:
-            sig = inspect.signature(cls.evaluate)
-            minimum_params = {"self", "theta", "x", "**kwargs"}
-            if len(sig.parameters) < len(minimum_params):
-                msg = f"{cls.__name__}.evaluate must have at least 4 parameters:"
-                msg += " (self, theta, x, **kwargs)"
-                logger.error(msg)
-                raise TypeError(msg)
-
-            kind_kwargs = inspect.Parameter.VAR_KEYWORD
-            set_kinds = {p.kind for p in sig.parameters.values()}
-            if kind_kwargs not in set_kinds:
-                msg = f"{cls.__name__}.evaluate must accept **kwargs."
-                logger.error(msg)
-                raise TypeError(msg)
-        else:
-            msg = f"{cls.__name__} does not implement evaluate method."
-            logger.error(msg)
-            raise NotImplementedError(msg)
-
-        if "n_params" not in cls.__dict__:
-            msg = f"{cls.__name__} does not implement n_params property."
-            logger.error(msg)
-            raise NotImplementedError(msg)
-
-    # To be implemented by subclasses --------------------------------------------------
-    @property
+    @abstractmethod
     def n_params(self) -> int:
         """Number of parameters in the model."""
-        msg = "Subclasses of BaseModel must implement n_params property."
-        logger.error(msg)
-        raise NotImplementedError(msg)
 
     @property
     def param_names(self) -> list[str]:
@@ -332,13 +284,14 @@ class BaseModel:
         """
         return [f"p{i}" for i in range(self.n_params)]
 
-    def evaluate(  # pyrefly: ignore
+    @abstractmethod
+    def evaluate(
         self,
         theta: list | np.ndarray,
         x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Evaluate the model or submodel at the given parameters `theta` and input `x`.
+        """Evaluate the model at the given parameters `theta` and input `x`.
 
         Parameters
         ----------
@@ -355,37 +308,158 @@ class BaseModel:
         np.ndarray
             Array of model predictions for the corresponding inputs.
 
-
-        Raises
-        ------
-        NotImplementedError
-            Models needs to implement this method
-
         """
-        del theta, x, kwargs
-        msg = "Subclasses of BaseModel must implement evaluate method."
-        logger.error(msg)
-        raise NotImplementedError(msg)
 
-    # Implemented methods --------------------------------------------------------------
+    # Implemented methods.
+    def __repr__(self) -> str:
+        """Short description: class, name and number of parameters."""
+        return f"<{type(self).__name__} {self.name!r}, n_params={self.n_params}>"
+
     @property
     def name(self) -> str:
-        """Get the name of the model."""
+        """Label of the model.
+
+        The ``name`` given at construction, or the lower-cased class name.
+        """
         if self._name:
             return self._name
         return self.__class__.__name__.lower()
 
     @property
-    def layout(self) -> Layout:
-        """Build and return the Layout of the model."""
-        b = _LayoutBuilder()
-        _walk_layout(self, b)
-        return b.build()
+    def formula(self) -> str:
+        """Readable expression of the model.
+
+        For example: ``"(vgamma + FS)"``; the name for leaves.
+        """
+        if self._formula:
+            return self._formula
+        return self.name
 
     @property
-    def ndim(self) -> int:
-        """Total number of parameters in the model."""
-        return self.layout.ndim
+    def children(self) -> tuple[BaseModel, ...]:
+        """Sub-models; empty for a leaf."""
+        return ()
+
+    @property
+    def layout(self) -> TreeLayout:
+        """Parameter layout of the model tree, rebuilt on each access.
+
+        See ``TreeLayout``.
+        """
+        return TreeLayout.from_model(self)
+
+    def __add__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Addition between BaseModel."""
+        return CompoundModel(np.add, self, other, symbol="+")
+
+    def __radd__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Right addition operator for model composition."""
+        return CompoundModel(np.add, other, self, symbol="+")
+
+    def __sub__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Subtraction operator for model composition."""
+        return CompoundModel(np.subtract, self, other, symbol="-")
+
+    def __rsub__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Right subtraction operator for model composition."""
+        return CompoundModel(np.subtract, other, self, symbol="-")
+
+    def __mul__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Multiplication operator for model composition."""
+        return CompoundModel(np.multiply, self, other, symbol="*")
+
+    def __rmul__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Right multiplication operator for model composition."""
+        return CompoundModel(np.multiply, other, self, symbol="*")
+
+    def __truediv__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Division operator for model composition."""
+        return CompoundModel(np.divide, self, other, symbol="/")
+
+    def __rtruediv__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Right division operator for model composition."""
+        return CompoundModel(np.divide, other, self, symbol="/")
+
+    def __pow__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Power operator for model composition."""
+        return CompoundModel(np.power, self, other, symbol="**")
+
+    def __rpow__(self, other: float | np.number | BaseModel) -> CompoundModel:
+        """Right power operator for model composition."""
+        return CompoundModel(np.power, other, self, symbol="**")
+
+    def __neg__(self) -> CompoundModel:
+        """Negation operator for model composition."""
+        return CompoundModel(np.negative, self, symbol="-")
+
+    def validate_interface(self) -> None:
+        """Check that ``n_params`` and ``param_names`` are consistent.
+
+        Called automatically for every leaf when the layout is built (and
+        therefore by ``compile_model``), since ``n_params`` usually depends on
+        constructor arguments and can only be checked on an instance.
+
+        Raises
+        ------
+        TypeError
+            When ``n_params`` is not an integer.
+        ValueError
+            When ``n_params`` is negative; when ``param_names`` does not hold
+            exactly ``n_params`` entries; when a parameter name is empty,
+            not a string, contains reserved characters (``".[]"``) or is
+            duplicated; or when the model name is empty or contains ``"."``,
+            ``"["`` or ``"]"``.
+
+        """
+        cls_name = type(self).__name__
+        n_params = self.n_params
+        # n_params must be a integer number
+        if isinstance(n_params, bool) or not isinstance(n_params, numbers.Integral):
+            msg = f"{cls_name}.n_params must be an int,"
+            msg += f" got {type(n_params).__name__}."
+            logger.error(msg)
+            raise TypeError(msg)
+        # n_params must be positive
+        if n_params < 0:
+            msg = f"{cls_name}.n_params must be >= 0, got {n_params}."
+            logger.error(msg)
+            raise ValueError(msg)
+
+        # number of param_names must be consistent with n_params
+        names = list(self.param_names)
+        if len(names) != n_params:
+            msg = f"{cls_name} declares n_params={n_params} but param_names has"
+            msg += f" {len(names)} entries: {names}."
+            logger.error(msg)
+            raise ValueError(msg)
+
+        # param_names must be (non-empty) strings and cannot contain reserved symbol.
+        invalid = [
+            n
+            for n in names
+            if not isinstance(n, str)
+            or not n
+            or bool(_RESERVED_MODEL_CHARS.intersection({*n}))
+        ]
+        if invalid:
+            msg = f"{cls_name}.param_names must be non-empty strings without "
+            msg += f"any reserved char `{''.join(_RESERVED_MODEL_CHARS)}`."
+            msg += f" Got {invalid}."
+            logger.error(msg)
+            raise ValueError(msg)
+
+        # param_names must not be duplicated
+        duplicated = sorted({n for n in names if names.count(n) > 1})
+        if duplicated:
+            msg = f"{cls_name}.param_names contains duplicates: {duplicated}."
+            logger.error(msg)
+            raise ValueError(msg)
+
+        # check model name does not contain reserved characters
+        if not self.name or _RESERVED_MODEL_CHARS & set(self.name):
+            msg = f"{cls_name}: model name {self.name!r} cannot contain `.`, `[` or `]`"
+            logger.error(msg)
+            raise ValueError(msg)
 
     def evaluate_local(
         self,
@@ -393,15 +467,16 @@ class BaseModel:
         x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Evaluate the model at the given input `x` and local parameters `theta_local`.
+        """Evaluate model at the given input ``x`` and local params ``theta_local``.
 
-        This method is used internally by the BinaryOp and UnaryOp classes to
-        evaluate the model with the correct subset of parameters.
+        Used by ``CompoundModel.evaluate`` on each child, so that a wrong parameter
+        count fails with a clear message. The compiled path calls ``evaluate``
+        directly to skip this check.
 
         Parameters
         ----------
         theta_local : list | np.ndarray
-            The model parameters for the local submodel.
+            The model parameters for the local sub-model.
         x : float | list | np.ndarray
             The input values at which to evaluate the model.
         **kwargs : object
@@ -428,117 +503,8 @@ class BaseModel:
             raise ValueError(msg)
         return self.evaluate(theta_local, x, **kwargs)
 
-    # Algebraic composition operators --------------------------------------------------
-    def __add__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Addition operator for model composition."""
-        return BinaryOp(self, _wrap_scalar(other), np.add, "+")
 
-    def __radd__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Right addition operator for model composition."""
-        return BinaryOp(_wrap_scalar(other), self, np.add, "+")
-
-    def __sub__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Subtraction operator for model composition."""
-        return BinaryOp(self, _wrap_scalar(other), np.subtract, "-")
-
-    def __rsub__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Right subtraction operator for model composition."""
-        return BinaryOp(_wrap_scalar(other), self, np.subtract, "-")
-
-    def __mul__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Multiplication operator for model composition."""
-        return BinaryOp(self, _wrap_scalar(other), np.multiply, "*")
-
-    def __rmul__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Right multiplication operator for model composition."""
-        return BinaryOp(_wrap_scalar(other), self, np.multiply, "*")
-
-    def __truediv__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Division operator for model composition."""
-        return BinaryOp(self, _wrap_scalar(other), np.divide, "/")
-
-    def __rtruediv__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Right division operator for model composition."""
-        return BinaryOp(_wrap_scalar(other), self, np.divide, "/")
-
-    def __pow__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Power operator for model composition."""
-        return BinaryOp(self, _wrap_scalar(other), np.power, "**")
-
-    def __rpow__(self, other: float | np.number | BaseModel) -> BinaryOp:
-        """Right power operator for model composition."""
-        return BinaryOp(_wrap_scalar(other), self, np.power, "**")
-
-    def __neg__(self) -> UnaryOp:
-        """Negation operator for model composition."""
-        return UnaryOp(self, np.negative, "-")
-
-
-def _wrap_scalar(obj: float | np.number | BaseModel) -> BaseModel:
-    """Return a `BaseModel` instance representing the input object.
-
-    Create a `FixedConstant` model from a scalar value, or return the input
-    if it's already a `BaseModel`.
-
-    Parameters
-    ----------
-    obj : float | np.number | BaseModel
-        The object to convert into a `BaseModel`. If it's a scalar (float or
-        numpy number), it will be wrapped in a `FixedConstant` model. If it's
-        already a `BaseModel`, it will be returned as is.
-
-    Returns
-    -------
-    BaseModel
-        The wrapped `BaseModel` instance.
-
-    Raises
-    ------
-    TypeError
-        When the input object is not a scalar value or a `BaseModel`.
-
-    """
-    if isinstance(obj, BaseModel):
-        return obj
-    if isinstance(obj, (int, float, np.number)):
-        return FixedConstant(value=float(obj))
-    msg = f"Cannot convert object of type {type(obj)} into a BaseModel"
-    logger.error(msg)
-    raise TypeError(msg)
-
-
-def _walk_layout(m: BaseModel, b: _LayoutBuilder) -> None:
-    """Walk the binary tree of a composite model to set the _LayoutBuilder.
-
-    Parameters
-    ----------
-    m : BaseModel
-        The model node to process in the layout building. This can be a leaf
-        node (primitive or user-defined model) or an internal node (UnaryOp or
-        BinaryOp).
-    b : _LayoutBuilder
-        The _LayoutBuilder instance that is being used to build the layout. This object
-        is modified in-place as the tree is walked, with parameters from each node
-        being added to the builder.
-
-    """
-    if isinstance(m, FixedConstant):
-        return
-
-    if isinstance(m, UnaryOp):
-        _walk_layout(m.operand, b)
-        return
-
-    # Use model label instead of left/right/operand
-    if isinstance(m, BinaryOp):
-        _walk_layout(m.left, b)
-        _walk_layout(m.right, b)
-        return
-
-    # leaf / primitive or user-defined model: allocate its local block
-    b.add_node_params(m)
-
-
+# FixedConstant BaseModel -------------------------------------------------------------
 class FixedConstant(BaseModel):
     """Fixed constant model.
 
@@ -550,18 +516,19 @@ class FixedConstant(BaseModel):
     filled with the constant value.
     """
 
-    def __init__(self, value: float, name: str | None = None) -> None:
+    def __init__(self, value: float | np.number, name: str | None = None) -> None:
         """Initialize the FixedConstant model with a fixed value.
 
         Parameters
         ----------
-        value : float
+        value : float | np.number
             The constant value that this model will always return when evaluated.
         name : str | None, optional
             The name of the model. If None, the name is set to "fixed_c".
 
         """
-        self._value = value
+        # pyrefly: ignore [unnecessary-type-conversion]
+        self._value = float(value)
         if name is None:
             name = "fixed_c"
         super().__init__(name=name)
@@ -609,161 +576,144 @@ class FixedConstant(BaseModel):
         return np.full_like(x, self._value, dtype=float)
 
 
-class UnaryOp(BaseModel):
-    """Handle unary operations of a given BaseModel."""
+# CompoundModel to combine multiple models together ------------------------------------
+class CompoundModel(BaseModel):
+    """Composite model that combines the outputs of sub-models.
 
-    def __init__(self, operand: BaseModel, op_func: np.ufunc, symbol: str) -> None:
-        """Class that handles unary operations of a given BaseModel.
+    A ``CompoundModel`` owns no parameters of its own. It evaluates each child on its
+    own block of ``theta`` and combines the outputs with ``func(*outputs)``.
+    Its parameter vector is the concatenation of its children's vectors, in
+    order (depth-first, left to right for nested nodes).
 
-        Parameters
-        ----------
-        operand : BaseModel
-            The model to which the unary operation will be applied.
-        op_func : np.ufunc
-            The numpy ufunc that defines the unary operation (e.g., np.exp, np.log,
-            np.negative).
-        symbol : str
-            The symbol representing the unary operation (e.g., "exp", "log", "-"),
-            used for naming the composed model.
+    ``CompoundModel`` instances are usually created by the algebraic operators of
+    ``BaseModel`` (``a + b`` gives ``CompoundModel(np.add, a, b, symbol="+")``, and
+    ``-a`` gives ``CompoundModel(np.negative, a, symbol="-")``). They can also be
+    built directly to apply any element-wise function, e.g.
+    ``CompoundModel(np.exp, model)`` or ``CompoundModel(np.maximum, a, b)``.
 
-        """
-        self.operand = operand
-        self.op_func = op_func
-        self.symbol = symbol
-        super().__init__(name=f"{symbol}({operand.name})")
+    Parameters
+    ----------
+    func : Callable[..., np.ndarray]
+        Function called as ``func(*child_outputs)``, with one array per
+        operand, in order. It must accept as many arguments as there are
+        operands. Use a picklable function (any NumPy ufunc, or a module-level
+        function) so that a ``CompiledModel`` built from this node can be
+        pickled; lambdas and local functions cannot.
+    *operands : BaseModel | float | np.number
+        Sub-models to combine, at least one. Scalars are wrapped in
+        ``FixedConstant``.
+    symbol : str | None, optional
+        Symbol used to build ``formula``. With two operands it is written
+        between them, ``"(a + b)"``; otherwise as a prefix, ``"-(a)"``.
+        Defaults to the name of ``func``, giving e.g. ``"exp(a)"`` or
+        ``"maximum(a, b)"``.
+    name : str | None, optional
+        Label of the node. It is not used as a layout key, since only leaf
+        models get keys. Defaults to the lower-cased class name.
 
-    @property
-    def n_params(self) -> int:
-        """Number of parameters.
+    Attributes
+    ----------
+    node_func : Callable[..., np.ndarray]
+        The combining function, ``func``.
+    operands : tuple[BaseModel, ...]
+        The wrapped operands; same as ``children``.
+    symbol : str
+        Symbol used in ``formula``.
 
-        Same as the `operand` model.
+    Raises
+    ------
+    ValueError
+        When no operand is given.
+    TypeError
+        When an operand is neither a ``BaseModel`` nor a real scalar.
 
-        Returns
-        -------
-        int
-            The number of parameters in the unary operation, which is the same as
-            the number of parameters in the `operand` model.
+    Notes
+    -----
+    - To write a custom composite, subclass ``CompoundModel`` and override
+      ``combine``. The layout and the compiler call ``combine`` on every node
+      that has children.
+    - A composite must not own parameters: ``n_params`` is always the sum of
+      the children's ``n_params``.
+    - ``param_names`` returns the global names from ``layout.names``, which
+      are prefixed with ``"<key>."`` where they would otherwise be ambiguous.
 
-        """
-        return self.operand.n_params
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from velocefw.model import Constant, FourierSeries, CompoundModel
+    >>> from velocefw.model import PolynomialBasis
+    >>> model = Constant(name="vgamma") + FourierSeries(nharm=1)
+    >>> model.formula
+    '(vgamma + FS)'
+    >>> model.n_params
+    3
+    >>> envelope = CompoundModel(np.exp, PolynomialBasis(degree=2, name="env"))
+    >>> envelope.formula
+    'exp(env)'
+    >>> floor = Constant(name="floor")
+    >>> clipped = CompoundModel(np.maximum, floor, FourierSeries(nharm=1))
+    >>> clipped.layout.names
+    ['c', 'a1', 'b1']
 
-    @property
-    def param_names(self) -> list[str]:
-        """Parameter names.
-
-        Same as the `operand` model.
-
-        Returns
-        -------
-        list[str]
-            The parameter names for the unary operation, which are the same as
-            the parameter names of the `operand` model.
-
-        """
-        return self.operand.param_names
-
-    def evaluate(
-        self,
-        theta: list | np.ndarray,
-        x: float | list | np.ndarray,
-        **kwargs: object,
-    ) -> np.ndarray:
-        """Evaluate the function.
-
-        Evaluate the function by applying the unary operation to the operand
-        model.
-
-        Parameters
-        ----------
-        theta : list | np.ndarray
-            The model parameters.
-        x : float | list | np.ndarray
-            Array of input values at which to evaluate the model.
-        **kwargs : object
-            Additional keyword arguments that may be needed for evaluation.
-
-        Returns
-        -------
-        np.ndarray
-            Return an array of the same shape as `x` filled with the result of
-            applying the unary operation to the operand model evaluated at `x`.
-
-        """
-        return self.op_func(self.operand.evaluate(theta, x, **kwargs))
-
-
-class BinaryOp(BaseModel):
-    """Handle binary operations of two given BaseModels.
-
-    Two BaseModel instances are combined using a specified binary operation
-    defined by a numpy ufunc, and the resulting model can be evaluated at any
-    input `x` with the correct parameters. The class takes care of correctly
-    partitioning the parameter vector for the left and right models when
-    evaluating the composed model.
-
-    A series of BinaryOp instances can be combined to create complex model
-    expressions using standard operators like +, -, *, /, and **, allowing for
-    flexible and intuitive model composition.
     """
 
     def __init__(
         self,
-        left: BaseModel,
-        right: BaseModel,
-        op_func: np.ufunc,
-        symbol: str,
+        func: Callable[..., np.ndarray],
+        *operands: float | np.number | BaseModel,
+        symbol: str | None = None,
+        name: str | None = None,
     ) -> None:
-        """Class that handles binary operations of two given BaseModels.
+        """Wrap the operands and build the formula of the node."""
+        if not operands:
+            msg = "CompoundModel needs at least one operand."
+            logger.error(msg)
+            raise ValueError(msg)
 
-        Parameters
-        ----------
-        left : BaseModel
-            The left model in the binary operation.
-        right : BaseModel
-            The right model in the binary operation.
-        op_func : np.ufunc
-            The numpy ufunc that defines the binary operation (e.g., np.add,
-            np.subtract, np.multiply, np.divide, np.power).
-        symbol : str
-            The symbol representing the binary operation (e.g., "+", "-", "*",
-            "/", "**"), used for naming the composed model.
+        self.node_func = func
+        self.operands = tuple(_wrap_scalar(op) for op in operands)
+        self.symbol = symbol or getattr(func, "__name__", type(func).__name__)
+        formulas = [c.formula for c in self.operands]
+        if symbol and len(formulas) == 2:  # noqa: PLR2004
+            formula = f"({formulas[0]} {symbol} {formulas[1]})"  # (a + b)
+        else:
+            formula = (
+                f"{self.symbol}({', '.join(formulas)})"  # -(a), exp(a), maximum(a, b)
+            )
 
-        """
-        self.left = left
-        self.right = right
-        self.op_func = op_func
-        self.symbol = symbol
-        super().__init__(name=f"({left.name} {symbol} {right.name})")
+        super().__init__(name=name, formula=formula)
+
+    @property
+    def children(self) -> tuple[BaseModel, ...]:
+        """Sub-models combined by this node, in parameter order."""
+        return self.operands
 
     @property
     def n_params(self) -> int:
-        """Number of parameters.
-
-        Returns
-        -------
-        int
-            The number of parameters in the binary operation, which is the sum
-            of the number of parameters in the `left` and `right` models.
-
-        """
-        return self.left.n_params + self.right.n_params
+        """Total number of parameters: the sum over ``children``."""
+        return sum(c.n_params for c in self.operands)
 
     @property
     def param_names(self) -> list[str]:
-        """Global parameter names.
+        """Global parameter names of the sub-tree, as in ``layout.names``."""
+        return self.layout.names
 
-        Global parameter names as generated by the layout.
+    def combine(self, *outputs: np.ndarray) -> np.ndarray:
+        """Combine the children's outputs into the output of this node.
+
+        Parameters
+        ----------
+        *outputs : np.ndarray
+            One output per child, in the order of ``children``.
 
         Returns
         -------
-        list[str]
-            The global parameter names for the binary operation, which are the
-            concatenation of the parameter names of the `left` and `right` models.
-            The names take into account the structure of the model expression
-            tree to ensure uniqueness and interpretability.
+        np.ndarray
+            ``func(*outputs)``. Override this method in a subclass to define
+            a custom combination.
 
         """
-        return self.layout.names
+        return self.node_func(*outputs)
 
     def evaluate(
         self,
@@ -771,39 +721,43 @@ class BinaryOp(BaseModel):
         x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Evaluate the function.
+        """Evaluate every child on its block of ``theta`` and combine them.
 
-        Evaluate the function by evaluating the left and right models at the
-        given input `x` and parameters `theta`, and then applying the binary
-        operation to the results. The parameter vector `theta` is partitioned
-        into two parts: the first part corresponds to the parameters of the
-        `left` model and the second part corresponds to the parameters of the
-        `right` model. The method ensures that the correct subset of parameters
-        is passed to each model when evaluating them.
+        ``theta`` is split into consecutive blocks of ``child.n_params``
+        values, one per child, in the order of ``children``.
 
         Parameters
         ----------
         theta : list | np.ndarray
-            The model parameters (both left and right models).
+            Parameters of the whole sub-tree, of length ``n_params``.
         x : float | list | np.ndarray
-            Array of input values at which to evaluate the model.
+            Input values at which to evaluate the model.
         **kwargs : object
-            Additional keyword arguments that may be needed for evaluation.
+            Extra keyword arguments, forwarded unchanged to every child.
 
         Returns
         -------
         np.ndarray
-            Return an array of the same shape as `x` filled with the result of
-            applying the binary operation to the left and right models evaluated at `x`.
+            Output of ``combine`` applied to the children's outputs.
+
+        Raises
+        ------
+        ValueError
+            When ``theta`` does not have exactly ``n_params`` values.
 
         """
-        index_left = self.left.n_params
-        theta_left = theta[:index_left]
-        theta_right = theta[index_left:]
+        theta = np.asarray(theta, float).ravel()
+        if theta.size != self.n_params:
+            msg = f"{self.formula} expected {self.n_params} params, got {theta.size}."
+            logger.error(msg)
+            raise ValueError(msg)
+        outputs, start, stop = [], 0, 0
+        for child in self.operands:
+            start = stop
+            stop = start + child.n_params
+            outputs.append(child.evaluate_local(theta[start:stop], x, **kwargs))
+        return np.asarray(self.combine(*outputs))
 
-        return np.atleast_1d(
-            self.op_func(
-                self.left.evaluate_local(theta_left, x, **kwargs),
-                self.right.evaluate_local(theta_right, x, **kwargs),
-            ),
-        )
+    def __repr__(self) -> str:
+        """Short description: the formula and the total number of parameters."""
+        return f"<CompoundModel {self.formula}, n_params={self.n_params}>"

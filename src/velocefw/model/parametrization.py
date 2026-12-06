@@ -1,240 +1,230 @@
-"""Handle parametrization of model parameters.
+"""Map the free parameters of a fit to the full theta vector of a model.
 
-The Parametrization class defines how free parameters map to the full global
-theta vector.  It includes a static method for creating an identity
-parametrization (where all parameters are free) and a method for creating a
-parametrization with shared parameters based on specified groups of indices that
-should share the same free parameter. The mapping from free to full parameters
-is implemented in the expand function, which constructs the full theta vector
-from the free parameters according to the defined sharing structure.
+A ``Parametrization`` stores, for every full parameter, which free parameter
+feeds it (or that it is held fixed). ``expand`` then turns a free vector into
+the full vector, which is what models and compiled models evaluate. It is
+normally created by ``compile_model(model, fixed=..., shared=...)`` through
+``Parametrization.build``.
 """
 
 from __future__ import annotations
 
-import functools
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
 
-def _identity_expand(theta_free: np.ndarray, full_ndim: int) -> np.ndarray:
-    if len(theta_free) != full_ndim:
-        msg = f"Expected free theta of len {full_ndim}, got {len(theta_free)}"
-        logger.error(msg)
-        raise ValueError(msg)
-    return theta_free
-
-
-def _fixed_expand(
-    theta_free: np.ndarray,
-    full_ndim: int,
-    free_ndim: int,
-    fixed_index: int,
-    fixed_value: float,
-) -> np.ndarray:
-    theta_free = np.asarray(theta_free, dtype=float).ravel()
-    if len(theta_free) != free_ndim:
-        msg = f"Expected free theta of len {free_ndim}, got {len(theta_free)}"
-        logger.error(msg)
-        raise ValueError(msg)
-    theta_full = np.empty(full_ndim, dtype=float)
-    theta_full[:fixed_index] = theta_free[:fixed_index]
-    theta_full[fixed_index] = fixed_value
-    theta_full[fixed_index + 1 :] = theta_free[fixed_index:]
-    return theta_full
-
-
-def _shared_expand(
-    theta_free: np.ndarray,
-    full_ndim: int,
-    num_free_params: int,
-    classes: dict[int, list[int]],
-    root_to_free_index: dict[int, int],
-) -> np.ndarray:
-    theta_free = np.asarray(theta_free, dtype=float).ravel()
-    if len(theta_free) != num_free_params:
-        msg = f"Expected free theta of len {num_free_params}, got {len(theta_free)}"
-        logger.error(msg)
-        raise ValueError(msg)
-    theta_full = np.empty(full_ndim, dtype=float)
-    for root, indices in classes.items():
-        theta_full[indices] = theta_free[root_to_free_index[root]]
-    return theta_full
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Parametrization:
-    """Parametrization of a model.
+    """Mapping from the free parameter vector to the full one.
 
-    Maps the free parameters to the full global theta vector, which is the
-    concatenation of all node parameters.
+    ``expand(theta_free)`` returns ``theta_full`` with
+    ``theta_full[i] = theta_free[full_to_free[i]]`` for free entries and
+    ``theta_full[i] = fixed_values[i]`` for fixed ones (``full_to_free[i] == -1``).
+    Several full entries pointing to the same free index are tied together.
+
+    Parameters
+    ----------
+    full_to_free : np.ndarray
+        Integer array, one entry per full parameter: the index of the free
+        parameter that feeds it, or ``-1`` if it is fixed. Free indices must
+        cover ``0, ..., free_ndim - 1`` with no gaps.
+    fixed_values : np.ndarray
+        Float array of the same length. Values of the fixed entries; the other
+        entries are ignored (``nan`` by convention).
+
+    Raises
+    ------
+    ValueError
+        When the arrays are not 1-D with equal length, or when the free indices
+        have gaps.
+
+    Examples
+    --------
+    >>> p = Parametrization.build(4, fixed={1: 9.0}, shared=[[0, 3]])
+    >>> p.free_ndim
+    2
+    >>> p.expand([1.0, 2.0])
+    array([1., 9., 2., 1.])
+
     """
 
-    full_ndim: int
-    free_ndim: int
-    mask_free: np.ndarray
-    expand: Callable[[np.ndarray], np.ndarray]  # maps free theta to full theta
+    full_to_free: np.ndarray  # int, one entry per full parameter, -1 if fixed
+    fixed_values: np.ndarray  # float, used where full_to_free == -1 (nan elsewhere)
+    _free: np.ndarray = field(init=False, repr=False)
+    _free_index: np.ndarray = field(init=False, repr=False)
 
-    @staticmethod
-    def identity(full_ndim: int) -> Parametrization:
-        """Parametrization where all parameters are free (no sharing).
+    def __post_init__(self) -> None:
+        """Validate arrays and pre-compute the free-index lookup used by ``expand``."""
+        f = np.asarray(self.full_to_free, dtype=int)
+        values = np.asarray(self.fixed_values, dtype=float)
 
-        Parameters
-        ----------
-        full_ndim : int
-            Number of parameters in the full global theta vector.
+        if f.ndim != 1 or values.shape != f.shape:
+            msg = "full_to_free and fixed_values must be 1-D arrays of equal length."
+            logger.error(msg)
+            raise ValueError(msg)
 
-        Returns
-        -------
-        Parametrization
-            Identity parametrization where all parameters are free and there is
-            a 1-to-1 mapping between free and full parameters.
+        free = f[f >= 0]
+        if free.size and set(np.unique(free)) != set(range(free.max() + 1)):
+            msg = "Free indices must be 0 -> free_ndim-1 with no gaps."
+            logger.error(msg)
+            raise ValueError(msg)
 
-        """
-        expand = functools.partial(_identity_expand, full_ndim=full_ndim)
+        object.__setattr__(self, "full_to_free", f)
+        object.__setattr__(self, "fixed_values", values)
+        object.__setattr__(self, "_free", f >= 0)  # precomputed for expand
+        object.__setattr__(self, "_free_index", f[f >= 0])
 
-        mask_free = np.ones(full_ndim, dtype=bool)
-        return Parametrization(
-            full_ndim=full_ndim,
-            free_ndim=full_ndim,
-            mask_free=mask_free,
-            expand=expand,
-        )
-
-    @staticmethod
-    def with_fixed(
+    @classmethod
+    def build(
+        cls,
         full_ndim: int,
-        fixed_index: int,
-        fixed_value: float,
+        *,
+        fixed: Mapping[int, float] | None = None,
+        shared: Sequence[Sequence[int]] | Generator[list[int]] = (),
     ) -> Parametrization:
-        """Parametrization with one parameter held fixed at a constant value.
+        """Build a parametrization from fixed values and groups of tied parameters.
 
         Parameters
         ----------
         full_ndim : int
-            Total number of parameters in the full global theta vector.
-        fixed_index : int
-            Index of the parameter to fix in the full theta vector.
-        fixed_value : float
-            Value to hold the fixed parameter at.
+            Number of parameters in the full vector (``model.n_params``).
+        fixed : Mapping[int, float] | None, optional
+            Full index → value of the parameters held constant.
+        shared : Sequence[Sequence[int]] | Generator[list[int]], optional
+            Groups of full indices that share one free parameter, e.g.
+            ``[[0, 2], [1, 3, 4]]``. Overlapping groups are merged.
 
         Returns
         -------
         Parametrization
-            Parametrization with ``free_ndim = full_ndim - 1`` free parameters.
-            ``expand`` inserts ``fixed_value`` at ``fixed_index`` when mapping
-            the free vector back to the full vector.
-
-        """
-        free_ndim = full_ndim - 1
-        mask_free = np.ones(full_ndim, dtype=bool)
-        mask_free[fixed_index] = False
-        expand = functools.partial(
-            _fixed_expand,
-            full_ndim=full_ndim,
-            free_ndim=free_ndim,
-            fixed_index=fixed_index,
-            fixed_value=float(fixed_value),
-        )
-        return Parametrization(
-            full_ndim=full_ndim,
-            free_ndim=free_ndim,
-            mask_free=mask_free,
-            expand=expand,
-        )
-
-    @staticmethod
-    def from_shared(
-        full_ndim: int,
-        shared_groups: Sequence[Sequence[int]],
-    ) -> Parametrization:
-        """Parametrization with shared parameters.
-
-        Parameters
-        ----------
-        full_ndim : int
-            Total number of parameters in the full global theta vector.
-        shared_groups : Sequence[Sequence[int]]
-            Each inner sequence is a group of indices in the full theta vector
-            that should share the same free parameter. For example,
-            [[0, 2], [1, 3, 4]] means that indices 0 and 2 share one free
-            parameter, and indices 1, 3, and 4 share another free parameter.
-
-        Returns
-        -------
-        Parametrization
-            Parametrization where parameters in the same shared group are tied
-            together and share the same free parameter.
-            The mapping from free to full parameters is defined by the shared
-            groups, and any indices not included in any group are treated as
-            independent free parameters.
+            Free parameters are numbered in order of their first full index,
+            so ``np.array(names)[mask_free]`` lists them in free order. With no
+            ``fixed`` and no ``shared``, this is the identity.
 
         Raises
         ------
         ValueError
-            When any index in shared_groups is out of bounds (not in [0,
-            full_ndim-1]) or when the size of the vector of free parameters does
-            not match the expected number based on the shared groups.
-            `free_ndim = full_ndim - (total_shared_indices - number_of_shared_groups)`
+            When an index is outside ``[0, full_ndim)``, or when an index is
+            both fixed and shared.
 
         """
-        # Step 1: Initialize union-find structure
-        parent = list(range(full_ndim))
+        fixed = dict(fixed or {})
+        groups = [list(g) for g in shared]
 
-        def find(index: int) -> int:
-            """Find the root of the set containing 'index', with path compression."""
-            while parent[index] != index:
-                parent[index] = parent[parent[index]]  # Path compression
-                index = parent[index]
-            return index
+        # Check that input indices do not exceed possible values
+        for i in [*fixed, *(i for g in groups for i in g)]:
+            if not 0 <= i < full_ndim:
+                msg = f"Index {i} out of range for {full_ndim} parameters"
+                logger.error(msg)
+                raise ValueError(msg)
 
-        def union(index_a: int, index_b: int) -> None:
-            """Merge the sets containing 'index_a' and 'index_b'."""
-            root_a, root_b = find(index_a), find(index_b)
-            if root_a != root_b:
-                parent[root_b] = root_a
+        rep = list(range(full_ndim))  # representative of each index
+        # Make all members of a shared group have the same index (min value among them)
+        for g in groups:  # (union-find not needed: merge groups)
+            roots = {rep[i] for i in g}
+            target = min(roots)
+            rep = [target if r in roots else r for r in rep]
 
-        # Step 2: Merge indices in the same shared group
-        # Handle shared groups
-        for group in shared_groups:
-            if len(group) >= 2:  # noqa: PLR2004
-                for i in group[1:]:
-                    union(group[0], i)
+        # A fixed parameter cannot also be tied to other parameters
+        fixed_and_shared = sorted(set(fixed) & {i for g in groups for i in g})
+        if fixed_and_shared:
+            msg = f"Indices {fixed_and_shared} are both fixed and shared."
+            logger.error(msg)
+            raise ValueError(msg)
 
-        # Step 3: Collect all indices in each set
-        classes: dict[int, list[int]] = {}
-        for index in range(full_ndim):
-            root = find(index)
-            classes.setdefault(root, []).append(index)
+        # Create the full->free indices
+        full_to_free = np.full(full_ndim, -1)
+        order: dict[int, int] = {}
+        for i in range(full_ndim):
+            if i not in fixed:
+                full_to_free[i] = order.setdefault(rep[i], len(order))
 
-        # Step 4: Assign a unique free parameter to each set
-        # (Each set gets one free parameter)
-        unique_roots = sorted(classes.keys())
-        root_to_free_index = {root: i for i, root in enumerate(unique_roots)}
-        num_free_params = len(unique_roots)
+        # Create array of values for fixed terms and nan otherwise
+        values = np.full(full_ndim, np.nan)
+        for i, v in fixed.items():
+            values[i] = v
 
-        # Build mapping from free to full
-        expand = functools.partial(
-            _shared_expand,
-            full_ndim=full_ndim,
-            num_free_params=num_free_params,
-            classes=classes,
-            root_to_free_index=root_to_free_index,
-        )
+        return cls(full_to_free, values)
 
-        mask_free = np.zeros(full_ndim, dtype=bool)
-        for root in unique_roots:
-            mask_free[root] = True
-        return Parametrization(
-            full_ndim=full_ndim,
-            free_ndim=num_free_params,
-            mask_free=mask_free,
-            expand=expand,
+    @property
+    def full_ndim(self) -> int:
+        """Number of parameters in the full theta vector."""
+        return self.full_to_free.size
+
+    @property
+    def free_ndim(self) -> int:
+        """Number of free parameters (length of ``theta_free``)."""
+        return int(self.full_to_free.max(initial=-1)) + 1
+
+    @property
+    def fixed(self) -> dict[int, float]:
+        """Fixed parameters as ``{full_index: value}``."""
+        indices = np.flatnonzero(self.full_to_free < 0)
+        return {int(i): float(self.fixed_values[i]) for i in indices}
+
+    @property
+    def shared(self) -> tuple[tuple[int, ...], ...]:
+        """Groups of full indices tied to the same free parameter (size >= 2)."""
+        groups: dict[int, list[int]] = {}
+        for full_index, free_index in enumerate(self.full_to_free):
+            if free_index >= 0:
+                groups.setdefault(int(free_index), []).append(full_index)
+        return tuple(tuple(g) for g in groups.values() if len(g) > 1)
+
+    @property
+    def mask_free(self) -> np.ndarray:
+        """Boolean mask over the full vector that identifies free parameters.
+
+        True at the first index of each free parameter.
+        Selecting the full names with it gives one name per free parameter, in
+        free order (see ``CompiledModel.param_names_free``).
+        """
+        _, first = np.unique(self.full_to_free, return_index=True)
+        mask = np.zeros(self.full_ndim, bool)
+        mask[first] = True
+        return mask & self._free
+
+    def expand(self, theta_free: np.ndarray | list) -> np.ndarray:
+        """Expand a free parameter vector into the full parameter vector.
+
+        Parameters
+        ----------
+        theta_free : np.ndarray
+            Free parameters, of length ``free_ndim``.
+
+        Returns
+        -------
+        np.ndarray
+            Full parameter vector, of length ``full_ndim``: tied entries
+            repeat their free value and fixed entries hold their fixed value.
+
+        Raises
+        ------
+        ValueError
+            When ``theta_free`` does not have ``free_ndim`` values.
+
+        """
+        theta_free = np.asarray(theta_free, float).ravel()
+        if theta_free.size != self.free_ndim:
+            msg = f"Expected free theta of len {self.free_ndim}, got {theta_free.size}"
+            logger.error(msg)
+            raise ValueError(msg)
+
+        out = self.fixed_values.copy()
+        out[self._free] = theta_free[self._free_index]
+        return out
+
+    def __repr__(self) -> str:
+        """Printable representation of the Parametrization."""
+        return (
+            f"Parametrization(full_ndim={self.full_ndim}, free_ndim={self.free_ndim}, "
+            f"fixed={self.fixed}, shared={self.shared})"
         )

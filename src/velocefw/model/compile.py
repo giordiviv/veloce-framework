@@ -1,13 +1,10 @@
-"""Compile the model for faster evaluation and to specify parametrization.
+"""Compile a model into a fast callable of the free parameters.
 
-The `compile_model` function compiles a given model into a `CompiledModel` that
-can be evaluated more efficiently. The compilation process involves recursively
-traversing the model's expression tree and creating a single callable function
-that evaluates the entire model. This avoids the overhead of walking the tree
-and allocating slices every time the model is evaluated, which can be
-particularly beneficial when fitting with MCMC methods. The compiled model also
-supports a `Parametrization` that defines how the free parameters map to the
-full global theta vector, allowing for tied parameters and other constraints.
+``compile_model`` walks the model tree once and builds nested closures with
+precomputed parameter slices, so evaluating the model in a hot loop (an
+optimiser or MCMC sampler) does not re-walk the tree. It also builds a
+``Parametrization`` from ``fixed`` and ``shared``, so the returned
+``CompiledModel`` takes only the free parameters.
 """
 
 from __future__ import annotations
@@ -18,11 +15,15 @@ from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
-from .base import BinaryOp, UnaryOp
+from .base import CompoundModel
 from .parametrization import Parametrization
 
 if TYPE_CHECKING:
-    from .base import BaseModel, Layout
+    from collections.abc import Mapping, Sequence
+
+    from .base import BaseModel
+    from .layout import TreeLayout
+
 
 logger = logging.getLogger(__name__)
 
@@ -58,117 +59,128 @@ class EvaluateCallable(Protocol):
 
 
 # Faster evaluation with parametrization -------------------------------------------
+def _compile_tree(model: BaseModel, layout: TreeLayout) -> EvaluateCallable:
+    """Build the callable function for``model`` from its tree layout.
+
+    Each leaf reads its slice of ``theta_full`` from ``layout``; the leaves are
+    consumed in order and checked against the tree, so the walk and the layout
+    cannot drift apart.
+
+    Raises
+    ------
+    RuntimeError
+        When the tree and ``layout`` do not visit the same leaves in the same
+        order.
+
+    """
+    leaves = iter(layout.leaves)
+
+    def compile_fn(node: BaseModel) -> EvaluateCallable:
+        """Recursively compile the model expression tree into a single function."""
+        if isinstance(node, CompoundModel):
+            fns = tuple(compile_fn(c) for c in node.children)
+            combine = node.combine
+
+            def fn(
+                theta_full: np.ndarray,
+                x: np.ndarray,
+                **kwargs: object,
+            ) -> np.ndarray:
+                return combine(*(f(theta_full, x, **kwargs) for f in fns))
+
+            return fn
+
+        leaf = next(leaves)
+        if leaf.model is not node:
+            msg = f"Layout leaf {leaf.key!r} does not match model {node.name!r}."
+            logger.error(msg)
+            raise RuntimeError(msg)
+
+        span, evaluate = leaf.span, node.evaluate
+
+        def fn(theta_full: np.ndarray, x: np.ndarray, **kwargs: object) -> np.ndarray:
+            return evaluate(theta_full[span], x, **kwargs)
+
+        return fn
+
+    fn_full = compile_fn(model)
+    if next(leaves, None) is not None:
+        msg = "Layout has leaves that the model tree did not visit."
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    return fn_full
+
+
 def compile_model(
     model: BaseModel,
-    parametrization: Parametrization | None = None,
+    *,
+    fixed: Mapping[int, float] | None = None,
+    shared: Sequence[Sequence[int]] = (),
 ) -> CompiledModel:
-    """Compile the model for faster evaluation.
-
-    It returns a CompiledModel that avoids solving the possible model tree
-    everytime the model is evaluated. A Parametrization can be provided to
-    specify how the free parameters map to the full global theta vector,
-    allowing for tied parameters and other constraints. If no
-    parametrization is provided to the compile method, a parametrization
-    based on the model's layout will be used by default (identity mapping
-    with no shared parameters).
+    """Compile a model, optionally fixing or tying some of its parameters.
 
     Parameters
     ----------
     model : BaseModel
-        The model to compile.
-    parametrization : Parametrization | None
-        The parametrization to use for compilation. If None, the default
-        parametrization is used.
+        Model to compile (leaf or composite).
+    fixed : Mapping[int, float] | None, optional
+        Full index → value of parameters held constant. Use
+        ``model.layout.get_index(name)`` to find an index by name.
+    shared : Sequence[Sequence[int]], optional
+        Groups of full indices that share one free parameter, e.g.
+        ``[[0, 2], [1, 3, 4]]``.
 
     Returns
     -------
     CompiledModel
-        The compiled model.
+        Callable as ``compiled(theta_free, x=x, **kwargs)``.
+
+    Raises
+    ------
+    ValueError
+        When the model interface is inconsistent (see
+        ``BaseModel.validate_interface``) or the indices in ``fixed`` and
+        ``shared`` are invalid (see ``Parametrization.build``).
+
+    Examples
+    --------
+    >>> model = Constant(name="vgamma") + FourierSeries(nharm=1)
+    >>> cm = compile_model(model, fixed={model.layout.get_index("c"): 0.0})
+    >>> cm.param_names_free
+    ['a1', 'b1']
 
     """
     layout = model.layout
-    parametrization = parametrization or Parametrization.identity(layout.ndim)
-
-    # Check that the number of parameters used in the compiled function
-    # matches the expected number from the layout
-    if parametrization.full_ndim != layout.ndim:
-        msg = f"Expected {layout.ndim} dimensions in parametrization, "
-        msg += f"got {parametrization.full_ndim}"
-        logger.error(msg)
-        raise ValueError(msg)
-
-    def compile_fn(
-        node: BaseModel,
-        counter_params: int,
-    ) -> tuple[EvaluateCallable, int]:
-        """Recursively compile the model expression tree into a single function."""
-        if isinstance(node, UnaryOp):
-            operand_fn, counter_params = compile_fn(node.operand, counter_params)
-            op = node.op_func
-
-            def fn(
-                theta_full: np.ndarray,
-                x: np.ndarray,
-                **kwargs: object,
-            ) -> np.ndarray:
-                return op(operand_fn(theta_full, x, **kwargs))
-
-            return (fn, counter_params)
-        if isinstance(node, BinaryOp):
-            left_fn, counter_params = compile_fn(node.left, counter_params)
-            right_fn, counter_params = compile_fn(node.right, counter_params)
-            op = node.op_func
-
-            def fn(
-                theta_full: np.ndarray,
-                x: np.ndarray,
-                **kwargs: object,
-            ) -> np.ndarray:
-                return op(
-                    left_fn(theta_full, x, **kwargs),
-                    right_fn(theta_full, x, **kwargs),
-                )
-
-            return fn, counter_params
-
-        # leaf / primitive or user-defined model: allocate its local block
-        local_ndim = node.n_params
-        local_indices = slice(counter_params, counter_params + local_ndim)
-
-        def fn(
-            theta_full: np.ndarray,
-            x: np.ndarray,
-            **kwargs: object,
-        ) -> np.ndarray:
-            theta_local = theta_full[local_indices]
-            # Call node.evaluate, not node.evaluate_local, to avoid double
-            # checks in hot loops
-            return node.evaluate(theta_local, x, **kwargs)
-
-        return fn, counter_params + local_ndim
-
-    fn_full, _ = compile_fn(model, 0)
-
-    return CompiledModel(model, layout, parametrization, fn_full)
+    parametrization = Parametrization.build(layout.n_params, fixed=fixed, shared=shared)
+    return CompiledModel(model, layout, parametrization, _compile_tree(model, layout))
 
 
 @dataclass
 class CompiledModel:
-    """Compiled model ready for evaluation.
+    """Model compiled for fast evaluation of the free parameters.
 
-    Allow to produce a faster callable to evaluate the model at given inputs and
-    parameters, by compiling the model expression tree into a single function.
-    This can be particularly useful when fitting with MCMC methods. A compiled
-    model avoids re-walking the tree and re-allocating slices every call.
+    Created by ``compile_model``. Call it as ``compiled(theta_free, x=x,
+    **kwargs)``. It can be pickled: the closure is dropped when pickling and
+    rebuilt when un-pickling.
+
+    Attributes
+    ----------
+    model : BaseModel
+        The original model.
+    layout : TreeLayout
+        Layout of the full parameter vector.
+    parametrization : Parametrization
+        Mapping from free to full parameters.
+    fn_full : EvaluateCallable
+        Compiled function of the *full* parameter vector.
+
     """
 
     model: BaseModel
-    layout: Layout
+    layout: TreeLayout
     parametrization: Parametrization
     fn_full: EvaluateCallable
-    # x_fixed
-    # fn_full
-    # kwargs_fixed
 
     @property
     def n_params_free(self) -> int:
@@ -182,7 +194,11 @@ class CompiledModel:
 
     @property
     def param_names(self) -> list[str]:
-        """Names of all parameters in the full global theta vector."""
+        """Names of the free parameters, in the order of ``theta_free``.
+
+        A group of tied parameters is named after its first member; fixed
+        parameters are left out.
+        """
         return self.layout.names
 
     @property
@@ -191,52 +207,57 @@ class CompiledModel:
         mask = self.parametrization.mask_free
         return np.array(self.layout.names)[mask].tolist()
 
+    def free_index(self, name: str) -> int:
+        """Position of parameter ``name`` in ``theta_free``."""
+        i = int(self.parametrization.full_to_free[self.layout.get_index(name)])
+        if i < 0:
+            msg = f"Parameter {name!r} is fixed and has no free index."
+            logger.error(msg)
+            raise KeyError(msg)
+        return i
+
     def __getstate__(self) -> dict:
-        """Delete fn_full before trying to pickle the object."""
+        """Return the state without the closure (fn_full), which cannot be pickled."""
         state = self.__dict__.copy()
         del state["fn_full"]
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Set the state when unpacking the pickle file."""
+        """Restore the state and recompile the closure from ``model`` and ``layout``."""
         self.__dict__.update(state)
-        recompiled = compile_model(self.model, self.parametrization)
-        self.fn_full = recompiled.fn_full
+        self.fn_full = _compile_tree(self.model, self.layout)
 
     def __call__(
         self,
         theta_free: list | np.ndarray,
         *,
-        x: float | list | np.ndarray | None = None,
+        x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Evaluate the compiled model at the given free parameters and input `x`.
+        """Evaluate the model for free parameters ``theta_free`` and input ``x``.
 
         Parameters
         ----------
         theta_free : list | np.ndarray
-            The free parameters of the model, which will be expanded to the full
-            global theta vector using the parametrization.
-        x : np.ndarray | None, optional
-            The input values at which to evaluate the model. If None, it will be
-            determined based on the model's requirements (e.g., from kwargs or
-            default).
+            Free parameters, of length ``n_params_free``.
+        x : float | list | np.ndarray
+            Input values at which to evaluate the model (keyword-only).
         **kwargs : object
-            Additional keyword arguments that may be needed for evaluation.
+            Extra keyword arguments forwarded to every leaf (e.g. ``P``, ``E``).
 
         Returns
         -------
         np.ndarray
-            Return an array of model predictions for the corresponding inputs.
+            Model values, with the shape of ``x``.
+
+        Raises
+        ------
+        ValueError
+            When ``theta_free`` does not have ``n_params_free`` values.
 
         """
         # Handle theta
         theta_free = np.asarray(theta_free, float).ravel()
         theta_full = self.parametrization.expand(theta_free)
-        # Possibly add logic to have a default x if not provided.
-        if x is None:
-            msg = "Input x must be provided when evaluating the compiled model."
-            logger.error(msg)
-            raise ValueError(msg)
         x_use = np.asarray(x, float)
-        return self.fn_full(theta_full, x_use, **kwargs)
+        return np.asarray(self.fn_full(theta_full, x_use, **kwargs))
