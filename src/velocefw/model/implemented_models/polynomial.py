@@ -4,41 +4,49 @@ import logging
 
 import numpy as np
 
-from velocefw.model.base import BaseModel
+from velocefw.model._validation import check_positive_int, check_real
+from velocefw.model.abstract_models import LinearModel
 
 logger = logging.getLogger(__name__)
 
 
-class PolynomialBasis(BaseModel):
-    """Zero-mean polynomial model: a1*x + a2*x^2 + ... + an*x^n.
+class PolynomialBasis(LinearModel):
+    """Zero-mean polynomial.
 
-    The model is defined as a polynomial of degree `degree` with zero mean
-    (i.e., no constant term). The parameters of the model are the coefficients
-    of the polynomial terms, which are passed as arguments to the `evaluate`
-    method.
+    Expression:
+    ``f(x) = a1 u + a2 u**2 + ... + an u**n``, with ``u = (x - x0) / scale``.
 
-    NOTE: The constant term was removed to avoid degeneracies when combining
-    this model with others (e.g., a constant offset), and to allow for better
-    interpretability of the parameters as the amplitude of the polynomial terms.
+    The constant term is left out to avoid a degeneracy with ``Constant``.
 
-    Parameters (theta_local):
-      - a1, ..., an: coefficients of the polynomial terms.
+    Parameters
+    ----------
+    degree : int
+        Highest power, >= 1.
+    x0, scale : float, optional
+        Centre and scale of ``x``. Use them for time-like ``x`` (e.g. JD),
+        otherwise the powers overflow the conditioning. Defaults 0 and 1.
+    name : str, optional
+        Model name. Default ``"poly"``.
+
+    Notes
+    -----
+    Parameters: ``a1, ..., an``.
+
     """
 
-    def __init__(self, degree: int, name: str = "poly") -> None:
+    def __init__(
+        self,
+        degree: int,
+        *,
+        x0: float = 0.0,
+        scale: float = 1.0,
+        name: str = "poly",
+    ) -> None:
         """Initialize the polynomial basis model."""
-        if not isinstance(degree, int):
-            msg = f"degree must be an integer, got {type(degree).__name__}."
-            logger.error(msg)
-            raise TypeError(msg)
-
-        if degree < 1:
-            msg = f"degree must be at least 1, got {degree}."
-            logger.error(msg)
-            raise ValueError(msg)
-
+        self.degree = check_positive_int(degree, "degree", geq=1)
+        self.x0 = check_real(x0, "x0")
+        self.scale = check_real(scale, "scale", positive=True)
         super().__init__(name=name)
-        self.degree = degree
 
     @property
     def n_params(self) -> int:
@@ -49,6 +57,18 @@ class PolynomialBasis(BaseModel):
     def param_names(self) -> list[str]:
         """Parameter names."""
         return [f"a{i}" for i in range(1, self.degree + 1)]
+
+    def _u(self, x: float | list | np.ndarray) -> np.ndarray:
+        """Calculate the mean-subtracted and scaled variable."""
+        return (np.asarray(x, float) - self.x0) / self.scale
+
+    def design_matrix(
+        self,
+        x: float | list | np.ndarray,
+        **kwargs: object,  # noqa: ARG002
+    ) -> np.ndarray:
+        """Design matrix for polynomials."""
+        return self._u(x)[..., None] ** np.arange(1, self.degree + 1)
 
     def evaluate(
         self,
@@ -75,9 +95,14 @@ class PolynomialBasis(BaseModel):
             The model predictions for the corresponding inputs.
 
         """
-        x = np.asarray(x, float)
         theta = np.asarray(theta, float).ravel()
-        result = np.zeros_like(x)
-        for i in range(1, self.degree + 1):
-            result += float(theta[i - 1]) * x**i
-        return result
+        if theta.size != self.degree:
+            msg = f"{self.name} expected {self.degree} params, got {theta.size}."
+            logger.error(msg)
+            raise ValueError(msg)
+        u = self._u(x)
+        out = np.zeros_like(u)
+        for c in theta[::-1]:  # Horner: ((a_n u + a_{n-1}) u + ... + a_1) u
+            out += c  # in place, so a scalar x still returns an ndarray
+            out *= u
+        return out

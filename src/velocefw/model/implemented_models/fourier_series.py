@@ -11,54 +11,48 @@ from itertools import batched
 
 import numpy as np
 
-from velocefw.model.base import BaseModel
+from velocefw.model._validation import check_positive_int
+from velocefw.model.abstract_models import LinearModel, PeriodicModel
 
 logger = logging.getLogger(__name__)
 
 
-def calculate_phase(
-    x: float | list | np.ndarray,
-    period: float,
-    epoch: float,
-) -> np.ndarray:
-    """Calculate the phase of the input variable x given period and epoch."""
-    x = np.asarray(x, float)
-    return np.remainder(np.subtract(x, epoch) / period, 1.0)  # Phase in [0, 1) range
+class FourierSeries(PeriodicModel, LinearModel):
+    """Zero-mean Fourier series.
 
+    With phase ``phi = ((x - E) / P) mod 1``:
+    ``f = sum_n a_n cos(2 pi n phi) + b_n sin(2 pi n phi)``.
 
-class FourierSeries(BaseModel):
-    """Fourier series model.
+    The constant term is left out to avoid a degeneracy with ``Constant``.
 
-    The model is defined as a Fourier series of harmonics `nharm` with zero mean
-    (i.e., no constant term). The parameters of the model are the coefficients
-    of the Fourier series harmonics, which are passed as arguments to the
-    `evaluate` method.
+    Parameters
+    ----------
+    nharm : int
+        Number of harmonics, >= 1.
+    period, epoch : float, optional
+        Fixed ``P`` and ``E``. If omitted, they are read from the ``P`` / ``E``
+        keyword arguments of ``evaluate`` (defaults 1 and 0, i.e. ``x`` is
+        already a phase).
+    name : str, optional
+        Model name. Default ``"FS"``.
 
-    Parametrization: cos-sin
-    f(x) = ... + an * cos(2 * pi * n * x / P) + bn * sin(2 * pi * n * x / P)
+    Notes
+    -----
+    Parameters: ``a1, b1, ..., an, bn``.
 
-    NOTE: The constant term was removed to avoid degeneracies when combining
-    this model with others (e.g., a constant offset), and to allow for better
-    interpretability of the parameters as the amplitude of the FS harmonics.
-
-    Parameters (theta_local):
-      - a1, b1, ..., an, bn: coefficients of the FS harmonics.
     """
 
-    def __init__(self, nharm: int, name: str = "FS") -> None:
+    def __init__(
+        self,
+        nharm: int,
+        *,
+        period: float = 1.0,
+        epoch: float = 0.0,
+        name: str = "FS",
+    ) -> None:
         """Initialize the Fourier series model."""
-        if not isinstance(nharm, int):
-            msg = f"nharm must be an integer, got {type(nharm).__name__}."
-            logger.error(msg)
-            raise TypeError(msg)
-
-        if nharm < 1:
-            msg = f"nharm must be at least 1, got {nharm}."
-            logger.error(msg)
-            raise ValueError(msg)
-
-        super().__init__(name=name)
-        self.nharm = nharm
+        self.nharm = check_positive_int(nharm, "nharm", geq=1)
+        super().__init__(period=period, epoch=epoch, name=name)
 
     @property
     def n_params(self) -> int:
@@ -71,6 +65,23 @@ class FourierSeries(BaseModel):
         # Alternating a1, b1, a2, b2, ..., an, bn
         return [f"{coef}{i}" for i in range(1, self.nharm + 1) for coef in ("a", "b")]
 
+    def design_matrix(
+        self,
+        x: float | list | np.ndarray,
+        **kwargs: object,
+    ) -> np.ndarray:
+        """Design matrix for the FS model."""
+        arg = (
+            2
+            * np.pi
+            * self.phase(x, **kwargs)[..., None]
+            * np.arange(1, self.nharm + 1)
+        )
+        basis = np.empty((*arg.shape[:-1], 2 * self.nharm))
+        basis[..., 0::2] = np.cos(arg)
+        basis[..., 1::2] = np.sin(arg)
+        return basis
+
     def evaluate(
         self,
         theta: list | np.ndarray,
@@ -80,35 +91,14 @@ class FourierSeries(BaseModel):
         """Evaluate the model."""
         theta = np.asarray(theta, float).ravel()
         x = np.asarray(x, float)
-        period = kwargs.get("P", 1.0)  # Default period is 1.0 if not provided
-        epoch = kwargs.get("E", 0.0)  # Default epoch is 0.0 if not provided
-
-        # Validate that the required keyword arguments are provided
-        if not isinstance(period, (int, float)):
-            msg = f"Period P must be a number, got {type(period).__name__}."
-            logger.error(msg)
-            raise TypeError(msg)
-        if period <= 0:
-            msg = f"Period P must be positive, got {period}."
-            logger.error(msg)
-            raise ValueError(msg)
-        if not isinstance(epoch, (int, float)):
-            msg = f"Epoch E must be a number, got {type(epoch).__name__}."
-            logger.error(msg)
-            raise TypeError(msg)
-
         # Calculate the phase of x given period and epoch
-        x_phase = calculate_phase(x, period, epoch)
+        # `self.phase` takes care of phase-folding
+        phi = self.phase(x=x, **kwargs)
 
         result = np.zeros_like(x)
-
         # Batch theta into pairs of (a_n, b_n)
-        iter_coeff = enumerate(
-            batched(theta, 2),
-            1,
-        )
-        for n, (a_n, b_n) in iter_coeff:
-            factor = 2 * np.pi * n
-            result += a_n * np.cos(factor * x_phase) + b_n * np.sin(factor * x_phase)
+        for n, (a_n, b_n) in enumerate(batched(theta, 2), 1):
+            factor = 2 * np.pi * n * phi
+            result += a_n * np.cos(factor) + b_n * np.sin(factor)
 
         return result

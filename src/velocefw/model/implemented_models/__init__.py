@@ -16,15 +16,11 @@ Currently, the following models are implemented:
 """
 
 from velocefw.model.implemented_models.constant import Constant
-from velocefw.model.implemented_models.fourier_series import (
-    FourierSeries,
-    calculate_phase,
-)
+from velocefw.model.implemented_models.fourier_series import FourierSeries
 from velocefw.model.implemented_models.polynomial import PolynomialBasis
 
 __all__ = [
     "Constant",
     "FourierSeries",
     "PolynomialBasis",
-    "calculate_phase",
 ]
