@@ -82,23 +82,17 @@ class FourierSeries(PeriodicModel, LinearModel):
         basis[..., 1::2] = np.sin(arg)
         return basis
 
-    def evaluate(
+    def evaluate_phase(
         self,
-        theta: list | np.ndarray,
-        x: float | list | np.ndarray,
-        **kwargs: object,
+        theta: np.ndarray,
+        phase: np.ndarray,
+        **kwargs: object,  # noqa: ARG002
     ) -> np.ndarray:
         """Evaluate the model."""
-        theta = np.asarray(theta, float).ravel()
-        x = np.asarray(x, float)
-        # Calculate the phase of x given period and epoch
-        # `self.phase` takes care of phase-folding
-        phi = self.phase(x=x, **kwargs)
-
-        result = np.zeros_like(x)
+        result = np.zeros_like(phase)
         # Batch theta into pairs of (a_n, b_n)
         for n, (a_n, b_n) in enumerate(batched(theta, 2), 1):
-            factor = 2 * np.pi * n * phi
+            factor = 2 * np.pi * n * phase
             result += a_n * np.cos(factor) + b_n * np.sin(factor)
 
         return result
