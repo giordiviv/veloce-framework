@@ -74,6 +74,7 @@ from velocefw.model.compile import CompiledModel, compile_model
 from velocefw.model.implemented_models import (
     Constant,
     FourierSeries,
+    GroupOffsets,
     PolynomialBasis,
 )
 from velocefw.model.layout import Leaf, TreeLayout
@@ -86,6 +87,7 @@ __all__ = [
     "Constant",
     "FixedConstant",
     "FourierSeries",
+    "GroupOffsets",
     "Leaf",
     "LinearModel",
     "Parametrization",

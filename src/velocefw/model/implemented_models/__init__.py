@@ -15,12 +15,13 @@ Currently, the following models are implemented:
     an*cos(2*pi*n*x/P) + bn*sin(2*pi*n*x/P).
 """
 
-from velocefw.model.implemented_models.constant import Constant
+from velocefw.model.implemented_models.constant import Constant, GroupOffsets
 from velocefw.model.implemented_models.fourier_series import FourierSeries
 from velocefw.model.implemented_models.polynomial import PolynomialBasis
 
 __all__ = [
     "Constant",
     "FourierSeries",
+    "GroupOffsets",
     "PolynomialBasis",
 ]
