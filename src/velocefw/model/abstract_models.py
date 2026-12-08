@@ -64,6 +64,11 @@ class PeriodicModel(BaseModel):
 
     Leaf model defined on the phase: implement ``n_params`` and
     ``evaluate_phase(theta, phase, **kwargs)``.
+
+    ``period`` and ``epoch`` are configuration of the model instance, set at
+    construction. They are never read from call-time keyword arguments, so two
+    periodic components in one expression (e.g. pulsation and orbit) each keep
+    their own period. To fit the period, make it a parameter instead.
     """
 
     def __init__(
@@ -78,11 +83,9 @@ class PeriodicModel(BaseModel):
         self.epoch = check_real(epoch, "Epoch E")
         super().__init__(name=name)
 
-    def phase(self, x: float | list | np.ndarray, **kwargs: object) -> np.ndarray:
-        """Phase in [0, 1) of ``x``."""
-        period = check_real(kwargs.get("P", self.period), "Period P", positive=True)
-        epoch = check_real(kwargs.get("E", self.period), "Epoch E")
-        return calculate_phase(x, period, epoch)
+    def calc_phase(self, x: float | list | np.ndarray) -> np.ndarray:
+        """Phase in [0, 1) of ``x``, with the model's ``period`` and ``epoch``."""
+        return calculate_phase(x, self.period, self.epoch)
 
     def evaluate(
         self,
@@ -92,11 +95,7 @@ class PeriodicModel(BaseModel):
     ) -> np.ndarray:
         """Evaluate periodic model by calling `evaluate_phase`."""
         theta = np.asarray(theta, float).ravel()
-        return self.evaluate_phase(
-            np.asarray(theta, float).ravel(),
-            self.phase(x, **kwargs),
-            **kwargs,
-        )
+        return np.asarray(self.evaluate_phase(theta, self.calc_phase(x), **kwargs))
 
     @abstractmethod
     def evaluate_phase(

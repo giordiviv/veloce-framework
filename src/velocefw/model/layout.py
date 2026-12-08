@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -170,6 +171,57 @@ class TreeLayout:
         Valid inputs to ``mask`` and ``leaf``.
         """
         return list(self._by_key)
+
+    def check_model_kwargs(
+        self,
+        model_kwargs: object,
+    ) -> Mapping[str, Mapping[str, object]]:
+        """Check that ``model_kwargs`` maps leaf keys to keyword-argument mappings.
+
+        Parameters
+        ----------
+        model_kwargs : object
+            Expected ``Mapping[str, Mapping[str, object]]``: leaf key (see
+            ``model_names``) -> keyword arguments of that leaf, e.g.
+            ``{"offsets": {"group_ids": ids}}``.
+
+        Returns
+        -------
+        Mapping[str, Mapping[str, object]]
+            ``model_kwargs`` itself, now known to have that type (use the
+            returned value so type checkers see the narrowed type).
+
+        Raises
+        ------
+        TypeError
+            When ``model_kwargs`` or one of its values is not a mapping.
+        KeyError
+            When a key is not the key of a leaf of this layout.
+
+        """
+        # Check it is a mapping
+        if not isinstance(model_kwargs, Mapping):
+            msg = "model_kwargs must be a mapping {model key: {name: value}},"
+            msg += f" got {type(model_kwargs).__name__}."
+            logger.error(msg)
+            raise TypeError(msg)
+        # Check for unknown inputted keys
+        unknown = [k for k in model_kwargs if k not in self._by_key]
+        if unknown:
+            msg = f"model_kwargs given for unknown models {unknown}."
+            msg += f" Available: {self.model_names()}."
+            logger.error(msg)
+            raise KeyError(msg)
+        # Check that each key reports a mapping
+        not_mappings = [
+            k for k, v in model_kwargs.items() if not isinstance(v, Mapping)
+        ]
+        if not_mappings:
+            msg = "model_kwargs values must be mappings {name: value};"
+            msg += f" not the case for {not_mappings}."
+            logger.error(msg)
+            raise TypeError(msg)
+        return cast("Mapping[str, Mapping[str, object]]", model_kwargs)
 
     def leaf(self, key: str) -> Leaf:
         """Return the leaf with the given key.

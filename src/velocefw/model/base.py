@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ._tree import build_tree_fn
 from .layout import TreeLayout
 
 if TYPE_CHECKING:
@@ -300,8 +301,11 @@ class BaseModel(ABC):
         x : float | list | np.ndarray
             The input values at which to evaluate the model.
         **kwargs : object
-            Additional keyword arguments that may be needed for evaluation
-            (e.g., time of observation, etc.).
+            Per-observation inputs of this model (e.g. ``group_ids``), aligned
+            with ``x``. A composite takes them per model, keyed by leaf key
+            (``composite.evaluate(theta, x, offsets={"group_ids": ids})``), and
+            each leaf receives only its own. Configuration (e.g. a known
+            period) belongs in the constructor, not here.
 
         Returns
         -------
@@ -721,10 +725,16 @@ class CompoundModel(BaseModel):
         x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Evaluate every child on its block of ``theta`` and combine them.
+        """Evaluate every leaf on its block of ``theta`` and combine them.
 
-        ``theta`` is split into consecutive blocks of ``child.n_params``
-        values, one per child, in the order of ``children``.
+        Same signature as ``BaseModel.evaluate``. For a composite, the keyword
+        names are the leaf keys of ``self.layout`` and each value holds that
+        leaf's keyword arguments, so a composite is called as
+        ``model.evaluate(theta, x, offsets={"group_ids": ids})``, or, with a
+        mapping (needed for keys such as ``"poly[1]"``),
+        ``model.evaluate(theta, x, **model_kwargs)``. Each leaf receives only
+        its own entry. The tree is evaluated with the same function
+        ``compile_model`` builds, so both route the inputs the same way.
 
         Parameters
         ----------
@@ -733,17 +743,20 @@ class CompoundModel(BaseModel):
         x : float | list | np.ndarray
             Input values at which to evaluate the model.
         **kwargs : object
-            Extra keyword arguments, forwarded unchanged to every child.
+            Leaf key -> mapping of that leaf's keyword arguments.
 
         Returns
         -------
         np.ndarray
-            Output of ``combine`` applied to the children's outputs.
+            Output of the tree, with the shape of ``x``.
 
         Raises
         ------
         ValueError
             When ``theta`` does not have exactly ``n_params`` values.
+        KeyError, TypeError
+            When a keyword is not a leaf key or its value is not a mapping
+            (see ``TreeLayout.check_model_kwargs``).
 
         """
         theta = np.asarray(theta, float).ravel()
@@ -751,12 +764,10 @@ class CompoundModel(BaseModel):
             msg = f"{self.formula} expected {self.n_params} params, got {theta.size}."
             logger.error(msg)
             raise ValueError(msg)
-        outputs, start, stop = [], 0, 0
-        for child in self.operands:
-            start = stop
-            stop = start + child.n_params
-            outputs.append(child.evaluate_local(theta[start:stop], x, **kwargs))
-        return np.asarray(self.combine(*outputs))
+        layout = self.layout
+        model_kwargs = layout.check_model_kwargs(kwargs)
+        fn = build_tree_fn(self, layout)
+        return np.asarray(fn(theta, np.asarray(x, float), model_kwargs))
 
     def __repr__(self) -> str:
         """Short description: the formula and the total number of parameters."""

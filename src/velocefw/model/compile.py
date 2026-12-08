@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .base import CompoundModel
+from ._tree import EvaluateCallable, build_tree_fn
 from .parametrization import Parametrization
 
 if TYPE_CHECKING:
@@ -26,90 +26,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-
-class EvaluateCallable(Protocol):
-    """Protocol for the callable returned by the compiled model."""
-
-    def __call__(
-        self,
-        theta_full: np.ndarray,
-        x: np.ndarray,
-        **kwargs: object,
-    ) -> np.ndarray:
-        """Callable for evaluating the compiled model.
-
-        Parameters
-        ----------
-        theta_full : np.ndarray
-            The full global theta vector, which is the concatenation of all node
-            parameters.
-        x : np.ndarray
-            The input values at which to evaluate the model.
-        **kwargs : object
-            Additional keyword arguments that may be needed for evaluation.
-
-        Returns
-        -------
-        np.ndarray
-            Return an array of model predictions for the corresponding inputs.
-
-        """
-        ...
-
-
-# Faster evaluation with parametrization -------------------------------------------
-def _compile_tree(model: BaseModel, layout: TreeLayout) -> EvaluateCallable:
-    """Build the callable function for``model`` from its tree layout.
-
-    Each leaf reads its slice of ``theta_full`` from ``layout``; the leaves are
-    consumed in order and checked against the tree, so the walk and the layout
-    cannot drift apart.
-
-    Raises
-    ------
-    RuntimeError
-        When the tree and ``layout`` do not visit the same leaves in the same
-        order.
-
-    """
-    leaves = iter(layout.leaves)
-
-    def compile_fn(node: BaseModel) -> EvaluateCallable:
-        """Recursively compile the model expression tree into a single function."""
-        if isinstance(node, CompoundModel):
-            fns = tuple(compile_fn(c) for c in node.children)
-            combine = node.combine
-
-            def fn(
-                theta_full: np.ndarray,
-                x: np.ndarray,
-                **kwargs: object,
-            ) -> np.ndarray:
-                return combine(*(f(theta_full, x, **kwargs) for f in fns))
-
-            return fn
-
-        leaf = next(leaves)
-        if leaf.model is not node:
-            msg = f"Layout leaf {leaf.key!r} does not match model {node.name!r}."
-            logger.error(msg)
-            raise RuntimeError(msg)
-
-        span, evaluate = leaf.span, node.evaluate
-
-        def fn(theta_full: np.ndarray, x: np.ndarray, **kwargs: object) -> np.ndarray:
-            return evaluate(theta_full[span], x, **kwargs)
-
-        return fn
-
-    fn_full = compile_fn(model)
-    if next(leaves, None) is not None:
-        msg = "Layout has leaves that the model tree did not visit."
-        logger.error(msg)
-        raise RuntimeError(msg)
-
-    return fn_full
 
 
 def compile_model(
@@ -134,7 +50,7 @@ def compile_model(
     Returns
     -------
     CompiledModel
-        Callable as ``compiled(theta_free, x=x, **kwargs)``.
+        Callable as ``compiled(theta_free, x=x, model_kwargs=None)``.
 
     Raises
     ------
@@ -153,16 +69,18 @@ def compile_model(
     """
     layout = model.layout
     parametrization = Parametrization.build(layout.n_params, fixed=fixed, shared=shared)
-    return CompiledModel(model, layout, parametrization, _compile_tree(model, layout))
+    return CompiledModel(model, layout, parametrization, build_tree_fn(model, layout))
 
 
 @dataclass
 class CompiledModel:
     """Model compiled for fast evaluation of the free parameters.
 
-    Created by ``compile_model``. Call it as ``compiled(theta_free, x=x,
-    **kwargs)``. It can be pickled: the closure is dropped when pickling and
-    rebuilt when un-pickling.
+    Created by ``compile_model``.
+    Call it as ``compiled(theta_free, x=x, model_kwargs={key: {...}})``.
+
+    It can be pickled: the closure is dropped when pickling and rebuilt when
+    un-pickling.
 
     Attributes
     ----------
@@ -225,14 +143,14 @@ class CompiledModel:
     def __setstate__(self, state: dict) -> None:
         """Restore the state and recompile the closure from ``model`` and ``layout``."""
         self.__dict__.update(state)
-        self.fn_full = _compile_tree(self.model, self.layout)
+        self.fn_full = build_tree_fn(self.model, self.layout)
 
     def __call__(
         self,
         theta_free: list | np.ndarray,
         *,
         x: float | list | np.ndarray,
-        **kwargs: object,
+        model_kwargs: Mapping[str, Mapping[str, object]] | None = None,
     ) -> np.ndarray:
         """Evaluate the model for free parameters ``theta_free`` and input ``x``.
 
@@ -242,8 +160,10 @@ class CompiledModel:
             Free parameters, of length ``n_params_free``.
         x : float | list | np.ndarray
             Input values at which to evaluate the model (keyword-only).
-        **kwargs : object
-            Extra keyword arguments forwarded to every leaf (e.g. ``P``, ``E``).
+        model_kwargs : Mapping[str, Mapping[str, object]] | None, optional
+            Per-observation inputs, per model: leaf key (see
+            ``layout.model_names()``) -> keyword arguments of that leaf, e.g.
+            ``{"offsets": {"group_ids": ids}}``. Each leaf receives only its own.
 
         Returns
         -------
@@ -254,10 +174,15 @@ class CompiledModel:
         ------
         ValueError
             When ``theta_free`` does not have ``n_params_free`` values.
+        KeyError, TypeError
+            When ``model_kwargs`` is invalid (see
+            ``TreeLayout.check_model_kwargs``).
 
         """
-        # Handle theta
         theta_free = np.asarray(theta_free, float).ravel()
         theta_full = self.parametrization.expand(theta_free)
         x_use = np.asarray(x, float)
-        return np.asarray(self.fn_full(theta_full, x_use, **kwargs))
+        checked = self.layout.check_model_kwargs(
+            {} if model_kwargs is None else model_kwargs,
+        )
+        return np.asarray(self.fn_full(theta_full, x_use, checked))
