@@ -68,12 +68,27 @@ class Constant(LinearModel):
 class GroupOffsets(LinearModel):
     """One constant offset per group (instrument, campaign...) of observations.
 
-    Group IDs must be specified as numbers from 0 to #offsets-1.
+    The group of each observation is per-observation data, passed at call
+    time and never stored: ``group_ids``, an integer array of the shape of
+    ``x`` with values in ``0 .. n_groups - 1``. In a composite, pass it to this
+    model only: ``model_kwargs={"offsets": {"group_ids": ids}}``.
+
+    Parameters
+    ----------
+    n_groups : int
+        Number of groups, >= 1.
+    name : str, optional
+        Model name. Default ``"offsets"``.
+
+    Notes
+    -----
+    Parameters: ``offset_0, ..., offset_{n_groups-1}``.
+
     """
 
     def __init__(self, n_groups: int, name: str = "offsets") -> None:
         """Initialize multiple offsets."""
-        self.n_groups = check_positive_int(n_groups, "n_groups")
+        self.n_groups = check_positive_int(n_groups, "n_groups", geq=1)
         super().__init__(name=name)
 
     @property
@@ -91,23 +106,25 @@ class GroupOffsets(LinearModel):
         x: float | list | np.ndarray,
         **kwargs: object,
     ) -> np.ndarray:
-        """Design matrix based on ``group_ids``."""
-        x_array = np.asarray(x, dtype=float)
-
+        """One-hot design matrix from the ``group_ids`` keyword argument."""
         group_ids = kwargs.get("group_ids")
         if group_ids is None:
-            msg = "group_ids not present in kwargs."
+            msg = f"{self.name}: group_ids not given. In a composite pass"
+            msg += f" model_kwargs={{{self.name!r}: {{'group_ids': ids}}}}."
             logger.error(msg)
             raise ValueError(msg)
-        group_ids = np.asarray(group_ids, dtype=int)
-        if max(group_ids) > self.n_groups:
-            msg = f"{self.name}: group_ids values (max={np.max(group_ids)})"
-            msg += f"exceed n_groups ({self.n_groups})"
+        ids = np.asarray(group_ids)
+        if ids.shape != np.shape(x):
+            msg = f"{self.name}: group_ids shape {ids.shape} does not"
+            msg += f" match x shape {np.shape(x)}."
             logger.error(msg)
             raise ValueError(msg)
-        if group_ids.shape != np.shape(x_array):
-            msg = f"{self.name}: group_ids shape {group_ids.shape} does not"
-            msg = f" match x shape {np.shape(x)}."
+        valid = ids.size == 0 or (
+            ids.dtype.kind in "iu" and ids.min() >= 0 and ids.max() < self.n_groups
+        )
+        if not valid:
+            msg = f"{self.name}: group_ids must be integers in"
+            msg += f" [0, {self.n_groups - 1}]."
             logger.error(msg)
             raise ValueError(msg)
-        return np.eye(self.n_groups)[group_ids]  # one-hot
+        return np.eye(self.n_groups)[ids]  # one-hot

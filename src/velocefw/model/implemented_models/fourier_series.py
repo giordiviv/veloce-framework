@@ -1,13 +1,12 @@
 """Fourier series model implementation.
 
-The models are zero-mean Fourier series, that currently only support a single
-variable and are of the form:
+The models are zero-mean Fourier series of the phase
+``phi = ((x - E) / P) mod 1``:
 
-f(x) = ... + an * cos(2 * pi * n * x / P) + bn * sin(2 * pi * n * x / P)
+f(x) = ... + an * cos(2 * pi * n * phi) + bn * sin(2 * pi * n * phi)
 """
 
 import logging
-from itertools import batched
 
 import numpy as np
 
@@ -30,9 +29,8 @@ class FourierSeries(PeriodicModel, LinearModel):
     nharm : int
         Number of harmonics, >= 1.
     period, epoch : float, optional
-        Fixed ``P`` and ``E``. If omitted, they are read from the ``P`` / ``E``
-        keyword arguments of ``evaluate`` (defaults 1 and 0, i.e. ``x`` is
-        already a phase).
+        Period ``P`` and epoch ``E`` of the phase, fixed for this model.
+        Defaults 1 and 0, i.e. ``x`` is already a phase.
     name : str, optional
         Model name. Default ``"FS"``.
 
@@ -65,22 +63,22 @@ class FourierSeries(PeriodicModel, LinearModel):
         # Alternating a1, b1, a2, b2, ..., an, bn
         return [f"{coef}{i}" for i in range(1, self.nharm + 1) for coef in ("a", "b")]
 
-    def design_matrix(
-        self,
-        x: float | list | np.ndarray,
-        **kwargs: object,
-    ) -> np.ndarray:
-        """Design matrix for the FS model."""
-        arg = (
-            2
-            * np.pi
-            * self.phase(x, **kwargs)[..., None]
-            * np.arange(1, self.nharm + 1)
-        )
+    def _basis(self, phase: np.ndarray) -> np.ndarray:
+        """Basis ``cos(2 pi n phase), sin(2 pi n phase)``, shape (*phase, 2 nharm)."""
+        arg = 2 * np.pi * np.asarray(phase, float)[..., None]
+        arg = arg * np.arange(1, self.nharm + 1)
         basis = np.empty((*arg.shape[:-1], 2 * self.nharm))
         basis[..., 0::2] = np.cos(arg)
         basis[..., 1::2] = np.sin(arg)
         return basis
+
+    def design_matrix(
+        self,
+        x: float | list | np.ndarray,
+        **kwargs: object,  # noqa: ARG002
+    ) -> np.ndarray:
+        """Design matrix for the FS model."""
+        return self._basis(self.calc_phase(x))
 
     def evaluate_phase(
         self,
@@ -88,11 +86,5 @@ class FourierSeries(PeriodicModel, LinearModel):
         phase: np.ndarray,
         **kwargs: object,  # noqa: ARG002
     ) -> np.ndarray:
-        """Evaluate the model."""
-        result = np.zeros_like(phase)
-        # Batch theta into pairs of (a_n, b_n)
-        for n, (a_n, b_n) in enumerate(batched(theta, 2), 1):
-            factor = 2 * np.pi * n * phase
-            result += a_n * np.cos(factor) + b_n * np.sin(factor)
-
-        return result
+        """Evaluate the model (a wrong ``theta`` length raises ``ValueError``)."""
+        return self._basis(phase) @ np.asarray(theta, float)
